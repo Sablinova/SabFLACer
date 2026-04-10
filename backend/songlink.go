@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,10 +42,23 @@ type TrackAvailability struct {
 	DeezerURL string `json:"deezer_url,omitempty"`
 }
 
+type songLinkEntity struct {
+	ID           string   `json:"id"`
+	Type         string   `json:"type"`
+	Title        string   `json:"title"`
+	ArtistName   string   `json:"artistName"`
+	APIProvider  string   `json:"apiProvider"`
+	Platforms    []string `json:"platforms"`
+	ThumbnailURL string   `json:"thumbnailUrl"`
+}
+
 type songLinkAPIResponse struct {
-	LinksByPlatform map[string]struct {
-		URL string `json:"url"`
+	EntityUniqueId    string                      `json:"entityUniqueId"`
+	LinksByPlatform   map[string]struct {
+		URL      string `json:"url"`
+		EntityID string `json:"entityUniqueId"`
 	} `json:"linksByPlatform"`
+	EntitiesByUniqueId map[string]songLinkEntity `json:"entitiesByUniqueId"`
 }
 
 func NewSongLinkClient() *SongLinkClient {
@@ -430,6 +444,170 @@ func hasAnySongLinkData(links *resolvedTrackLinks) bool {
 		return false
 	}
 	return links.TidalURL != "" || links.AmazonURL != "" || links.DeezerURL != ""
+}
+
+// ResolveToSpotifyURL takes any music service URL (Tidal, Deezer, Apple Music,
+// Amazon Music, Qobuz, SoundCloud, YouTube Music, etc.) and resolves it to a
+// Spotify URL. Uses a multi-strategy approach:
+//   1. Deezer track URLs: extract track ID -> Deezer API for ISRC -> Spotify ISRC search
+//   2. Other URLs: song.link API -> extract Deezer entity -> ISRC -> Spotify search
+//   3. Fallback: song.link API -> extract title+artist -> Spotify text search
+func (s *SongLinkClient) ResolveToSpotifyURL(rawURL string) (string, error) {
+	cleanURL := strings.TrimSpace(rawURL)
+	if cleanURL == "" {
+		return "", fmt.Errorf("empty URL")
+	}
+
+	// Strategy 1: Deezer track URLs - direct ISRC extraction, no song.link needed
+	if isDeezerTrackURL(cleanURL) {
+		fmt.Println("Deezer track URL detected, extracting ISRC directly...")
+		isrc, err := getDeezerISRC(cleanURL)
+		if err == nil && isrc != "" {
+			spotifyURL, searchErr := resolveISRCToSpotifyURL(isrc)
+			if searchErr == nil {
+				return spotifyURL, nil
+			}
+			fmt.Printf("ISRC search failed (%v), trying song.link fallback...\n", searchErr)
+		} else {
+			fmt.Printf("Deezer ISRC extraction failed (%v), trying song.link...\n", err)
+		}
+	}
+
+	// Strategy 2+3: Use song.link to get entity metadata
+	fmt.Println("Querying song.link API...")
+	resp, err := s.fetchSongLinkLinksByURL(cleanURL, "")
+	if err != nil {
+		return "", fmt.Errorf("song.link resolution failed: %w", err)
+	}
+
+	// Strategy 2a: Check if song.link returned a Deezer link -> get ISRC -> search Spotify
+	if deezerLink, ok := resp.LinksByPlatform["deezer"]; ok && deezerLink.URL != "" {
+		fmt.Printf("Found Deezer link from song.link: %s\n", deezerLink.URL)
+		isrc, isrcErr := getDeezerISRC(deezerLink.URL)
+		if isrcErr == nil && isrc != "" {
+			spotifyURL, searchErr := resolveISRCToSpotifyURL(isrc)
+			if searchErr == nil {
+				return spotifyURL, nil
+			}
+			fmt.Printf("ISRC->Spotify search failed: %v\n", searchErr)
+		} else {
+			fmt.Printf("Deezer ISRC lookup failed: %v\n", isrcErr)
+		}
+	}
+
+	// Strategy 2b: Find any Deezer entity in entitiesByUniqueId and try ISRC
+	for uniqueID, entity := range resp.EntitiesByUniqueId {
+		if entity.APIProvider == "deezer" && entity.Type == "song" {
+			deezerTrackURL := fmt.Sprintf("https://www.deezer.com/track/%s", entity.ID)
+			fmt.Printf("Found Deezer entity %s, extracting ISRC...\n", uniqueID)
+			isrc, isrcErr := getDeezerISRC(deezerTrackURL)
+			if isrcErr == nil && isrc != "" {
+				spotifyURL, searchErr := resolveISRCToSpotifyURL(isrc)
+				if searchErr == nil {
+					return spotifyURL, nil
+				}
+				fmt.Printf("ISRC->Spotify search failed: %v\n", searchErr)
+			}
+			break
+		}
+	}
+
+	// Strategy 3: Extract title+artist from any entity and do a text search on Spotify
+	title, artist := extractBestTitleArtist(resp)
+	if title != "" {
+		query := fmt.Sprintf("\"%s\" %s", title, artist)
+		fmt.Printf("Searching Spotify for: %s\n", query)
+		spotifyURL, searchErr := searchSpotifyTrackByQuery(query)
+		if searchErr == nil {
+			return spotifyURL, nil
+		}
+		fmt.Printf("Spotify text search failed: %v\n", searchErr)
+	}
+
+	return "", fmt.Errorf("could not resolve to Spotify URL: all strategies failed for %s", rawURL)
+}
+
+// isDeezerTrackURL checks if the URL is a Deezer track URL.
+func isDeezerTrackURL(rawURL string) bool {
+	return strings.Contains(rawURL, "deezer.com") && strings.Contains(rawURL, "/track/")
+}
+
+// resolveISRCToSpotifyURL searches Spotify for a track with the given ISRC and
+// returns the Spotify URL of the first result.
+func resolveISRCToSpotifyURL(isrc string) (string, error) {
+	query := fmt.Sprintf("isrc:%s", strings.ToUpper(strings.TrimSpace(isrc)))
+	fmt.Printf("Searching Spotify by ISRC: %s\n", query)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	results, err := SearchSpotifyByType(ctx, query, "track", 1, 0)
+	if err != nil {
+		return "", fmt.Errorf("Spotify ISRC search failed: %w", err)
+	}
+
+	if len(results) == 0 {
+		return "", fmt.Errorf("no Spotify track found for ISRC %s", isrc)
+	}
+
+	spotifyURL := results[0].ExternalURL
+	if spotifyURL == "" {
+		return "", fmt.Errorf("Spotify result has no external URL for ISRC %s", isrc)
+	}
+
+	fmt.Printf("Resolved ISRC %s -> %s (%s - %s)\n", isrc, spotifyURL, results[0].Name, results[0].Artists)
+	return spotifyURL, nil
+}
+
+// searchSpotifyTrackByQuery searches Spotify with a free-text query and returns
+// the Spotify URL of the first track result.
+func searchSpotifyTrackByQuery(query string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	results, err := SearchSpotifyByType(ctx, query, "track", 1, 0)
+	if err != nil {
+		return "", fmt.Errorf("Spotify text search failed: %w", err)
+	}
+
+	if len(results) == 0 {
+		return "", fmt.Errorf("no Spotify track found for query: %s", query)
+	}
+
+	spotifyURL := results[0].ExternalURL
+	if spotifyURL == "" {
+		return "", fmt.Errorf("Spotify result has no external URL for query: %s", query)
+	}
+
+	fmt.Printf("Resolved query -> %s (%s - %s)\n", spotifyURL, results[0].Name, results[0].Artists)
+	return spotifyURL, nil
+}
+
+// extractBestTitleArtist picks the best title and artist from song.link entities.
+// Prefers well-known providers (Deezer, Tidal, Amazon, Apple Music) over others.
+func extractBestTitleArtist(resp *songLinkAPIResponse) (string, string) {
+	if resp == nil || len(resp.EntitiesByUniqueId) == 0 {
+		return "", ""
+	}
+
+	// Priority order for providers
+	preferred := []string{"deezer", "tidal", "amazon", "itunes", "napster", "pandora"}
+	for _, prov := range preferred {
+		for _, entity := range resp.EntitiesByUniqueId {
+			if entity.APIProvider == prov && entity.Title != "" {
+				return entity.Title, entity.ArtistName
+			}
+		}
+	}
+
+	// Fallback: use any entity with a title
+	for _, entity := range resp.EntitiesByUniqueId {
+		if entity.Title != "" {
+			return entity.Title, entity.ArtistName
+		}
+	}
+
+	return "", ""
 }
 
 func firstISRCMatch(body string) string {

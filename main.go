@@ -49,10 +49,15 @@ func runCLI() {
 	jsonOutput := flag.Bool("json", false, "Output results as JSON (for programmatic use)")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "SpotiFLAC CLI - Download lossless music from Spotify URLs\n\n")
-		fmt.Fprintf(os.Stderr, "Usage: %s [flags] <spotify-url>\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "SabFLACer - Download lossless music from any music service URL\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: %s [flags] <music-url>\n\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Supported services: Spotify, Tidal, Deezer, Apple Music, Amazon Music, Qobuz, SoundCloud, YouTube Music\n")
+		fmt.Fprintf(os.Stderr, "Non-Spotify URLs are automatically resolved to Spotify, then downloaded lossless.\n\n")
 		fmt.Fprintf(os.Stderr, "Examples:\n")
 		fmt.Fprintf(os.Stderr, "  %s https://open.spotify.com/track/...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s https://tidal.com/browse/track/...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s https://www.deezer.com/track/...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s https://music.apple.com/us/album/...\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s -o /tmp/music -service amazon https://open.spotify.com/album/...\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s -fallback -c 3 https://open.spotify.com/playlist/...\n\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "Flags:\n")
@@ -66,22 +71,81 @@ func runCLI() {
 		os.Exit(1)
 	}
 
-	spotifyURL := flag.Arg(0)
+	inputURL := flag.Arg(0)
 
 	// Validate URL
-	parsed, err := url.Parse(spotifyURL)
-	if err != nil || parsed.Host != "open.spotify.com" {
-		fmt.Fprintf(os.Stderr, "Error: Invalid Spotify URL. Must be from open.spotify.com\n")
+	parsed, err := url.Parse(inputURL)
+	if err != nil || parsed.Host == "" {
+		fmt.Fprintf(os.Stderr, "Error: Invalid URL\n")
 		os.Exit(1)
 	}
 
-	// Determine URL type
+	// Supported music service hosts (non-exhaustive, song.link handles the rest)
+	supportedHosts := map[string]bool{
+		"open.spotify.com":     true,
+		"spotify.com":          true,
+		"tidal.com":            true,
+		"listen.tidal.com":     true,
+		"www.deezer.com":       true,
+		"deezer.com":           true,
+		"deezer.page.link":     true,
+		"music.apple.com":      true,
+		"music.amazon.com":     true,
+		"www.qobuz.com":        true,
+		"play.qobuz.com":       true,
+		"open.qobuz.com":       true,
+		"soundcloud.com":       true,
+		"www.soundcloud.com":   true,
+		"m.soundcloud.com":     true,
+		"on.soundcloud.com":    true,
+		"www.youtube.com":      true,
+		"youtube.com":          true,
+		"youtu.be":             true,
+		"music.youtube.com":    true,
+	}
+
+	isSpotify := parsed.Host == "open.spotify.com" || parsed.Host == "spotify.com"
+
+	if !supportedHosts[parsed.Host] {
+		fmt.Fprintf(os.Stderr, "Error: Unsupported music service URL. Supported: Spotify, Tidal, Deezer, Apple Music, Amazon Music, Qobuz, SoundCloud, YouTube Music\n")
+		os.Exit(1)
+	}
+
+	// If non-Spotify URL, resolve to Spotify URL via song.link
+	spotifyURL := inputURL
+	if !isSpotify {
+		if !*jsonOutput {
+			fmt.Printf("Resolving %s URL to Spotify...\n", parsed.Host)
+		}
+		slClient := backend.NewSongLinkClient()
+		resolved, err := slClient.ResolveToSpotifyURL(inputURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: Could not resolve to Spotify URL: %v\n", err)
+			os.Exit(1)
+		}
+		spotifyURL = resolved
+		if !*jsonOutput {
+			fmt.Printf("Resolved to: %s\n\n", spotifyURL)
+		}
+		// Re-parse the resolved Spotify URL
+		parsed, err = url.Parse(spotifyURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: Invalid resolved Spotify URL: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	// Determine URL type from the (now guaranteed Spotify) URL
 	pathParts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
 	if len(pathParts) < 2 {
 		fmt.Fprintf(os.Stderr, "Error: Invalid Spotify URL format. Expected /track/ID, /album/ID, or /playlist/ID\n")
 		os.Exit(1)
 	}
 	urlType := pathParts[0]
+	// Handle intl- prefixed paths like /intl-us/track/ID
+	if strings.HasPrefix(urlType, "intl-") && len(pathParts) >= 3 {
+		urlType = pathParts[1]
+	}
 
 	if urlType != "track" && urlType != "album" && urlType != "playlist" {
 		fmt.Fprintf(os.Stderr, "Error: Unsupported Spotify URL type: %s (expected track, album, or playlist)\n", urlType)
@@ -126,8 +190,11 @@ func runCLI() {
 	}
 
 	if !*jsonOutput {
-		fmt.Printf("SpotiFLAC CLI\n")
-		fmt.Printf("  URL:      %s\n", spotifyURL)
+		fmt.Printf("SabFLACer\n")
+		fmt.Printf("  URL:      %s\n", inputURL)
+		if inputURL != spotifyURL {
+			fmt.Printf("  Spotify:  %s\n", spotifyURL)
+		}
 		fmt.Printf("  Type:     %s\n", urlType)
 		fmt.Printf("  Output:   %s\n", absOutput)
 		fmt.Printf("  Service:  %s", services[0])
