@@ -1,0 +1,35 @@
+# Binary
+sabflacer
+spotiflac_cli
+*.exe
+
+# Go
+*.test
+*.out
+go.work
+go.work.sum
+
+# Wails (not used in headless build)
+build/
+frontend/
+wails.json
+*.dll
+*.dylib
+*.so
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp/backup
+*.bak
+*.old
+*.orig
+*.tmp
